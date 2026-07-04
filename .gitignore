@@ -1,0 +1,20 @@
+# Secretos — NUNCA commitear
+.env
+.env.*
+*.key
+
+# Estado y caché del bot
+seen_jobs.json
+gemini_cache.json
+cache/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Datos personales
+*.pdf
+perfil.md
