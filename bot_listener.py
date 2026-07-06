@@ -53,7 +53,8 @@ AYUDA = (
     "(ofertas, cómo aplicar, tu perfil, entrevistas) y también:\n\n"
     "🔎 /buscar — corre la búsqueda de ofertas ahora\n"
     "📈 /estado — última corrida, ofertas vistas y umbral actual\n"
-    "🎚 /umbral 70 — solo notificar ofertas con match ≥ 70\n"
+    "🎚 /umbral 70 — solo notificar ofertas con match ≥ 70 (calidad)\n"
+    "🔝 /top 5 — máximo 5 ofertas por búsqueda, las mejores (cantidad)\n"
     "⏸ /pausa — dejo de mandarte ofertas hasta que digas /reanudar\n"
     "📌 Responde cualquier cosa al mensaje de una oferta cuando apliques "
     "(o usa /aplique) y te recuerdo hacer seguimiento en 5 días\n"
@@ -76,12 +77,15 @@ SYSTEM_PROMPT_BASE = (
     "oferta pide B2+ o bilingüe, dile honestamente que no aplica.\n\n"
     "Contexto del sistema: existe un script que busca ofertas en GetOnBoard "
     "y Computrabajo, las filtra y se las manda por este chat. Los comandos "
-    "son /buscar, /estado, /umbral N, /pausa y /reanudar (pausan/reactivan "
-    "las notificaciones de ofertas) y /aplique (registra una aplicación "
-    "para recordarle hacer seguimiento a los 5 días; también puede "
-    "simplemente responder al mensaje de la oferta). Si pide buscar "
-    "ofertas, recuérdale usar /buscar; si pide que pares de mandarle "
-    "ofertas, recuérdale /pausa.\n\n"
+    "son: /buscar (corre la búsqueda), /estado, /umbral N (CALIDAD: match "
+    "mínimo de 0 a 100 para notificar una oferta; NO es cantidad de "
+    "ofertas), /top N (CANTIDAD: máximo N ofertas por búsqueda, las de "
+    "mejor match), /pausa y /reanudar (pausan/reactivan las notificaciones) "
+    "y /aplique (registra una aplicación para recordarle hacer seguimiento "
+    "a los 5 días; también puede simplemente responder al mensaje de la "
+    "oferta). Si pide buscar ofertas, recuérdale /buscar; si pide que le "
+    "lleguen solo las N mejores, el comando correcto es /top N (¡no "
+    "/umbral!); si pide que pares de mandarle ofertas, /pausa.\n\n"
     f"=== PERFIL DE ERIK ===\n"
 )
 
@@ -273,6 +277,21 @@ def cmd_umbral(arg: str):
          if n else "🎚 Listo: modo calibración, te llega todo con su match.")
 
 
+def cmd_top(arg: str):
+    try:
+        n = int(arg)
+        assert 0 <= n <= 50
+    except (ValueError, AssertionError):
+        send("Usa: /top 5  (máximo de ofertas por búsqueda, las de mejor "
+             "match; 0 = sin límite)")
+        return
+    set_key(str(ENV_FILE), "MAX_ENVIOS", str(n))
+    os.environ["MAX_ENVIOS"] = str(n)
+    send(f"🔝 Listo: máximo {n} ofertas por búsqueda, las de mejor match. "
+         "Las que queden por fuera pueden llegarte en la siguiente corrida."
+         if n else "🔝 Listo: sin límite de ofertas por búsqueda.")
+
+
 def cmd_aplique(arg: str, msg: dict):
     """Registra una aplicación en Supabase (vía n8n) para el recordatorio.
     Uso: responder /aplique al mensaje de una oferta, o /aplique <url>."""
@@ -387,6 +406,7 @@ def registrar_comandos():
         {"command": "buscar", "description": "Buscar ofertas ahora"},
         {"command": "estado", "description": "Última corrida y umbral"},
         {"command": "umbral", "description": "Fijar match mínimo (0-100)"},
+        {"command": "top", "description": "Máximo de ofertas por búsqueda"},
         {"command": "pausa", "description": "Pausar búsquedas y notificaciones"},
         {"command": "reanudar", "description": "Reactivar las notificaciones"},
         {"command": "aplique", "description": "Registrar que apliqué a una oferta"},
@@ -421,6 +441,8 @@ def handle_message(msg: dict):
             cmd_estado()
         elif cmd == "/umbral":
             cmd_umbral(arg)
+        elif cmd == "/top":
+            cmd_top(arg)
         elif cmd == "/aplique":
             cmd_aplique(arg, msg)
         elif cmd in ("/start", "/ayuda", "/help"):

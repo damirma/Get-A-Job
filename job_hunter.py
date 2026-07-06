@@ -47,6 +47,11 @@ PERFIL_FILE = BASE_DIR / "perfil.md"
 # score básico, con el match visible, para ver dónde cae el corte natural.
 MIN_MATCH = int(os.getenv("MIN_MATCH", "0"))
 
+# Máximo de ofertas a enviar por corrida, las N de mejor match (configurable
+# desde el bot con /top). 0 = sin límite. Las que queden por fuera NO se
+# marcan como vistas: pueden llegar en la siguiente corrida.
+MAX_ENVIOS = int(os.getenv("MAX_ENVIOS", "0"))
+
 # Keywords de tu stack -> puntos. Ajusta pesos a tu gusto.
 KEYWORDS = {
     "junior": 5, "trainee": 5, "practicante": 4, "aprendiz": 3,
@@ -504,6 +509,10 @@ def main():
     enviadas = 0
     try:
         for job in candidatas:
+            if MAX_ENVIOS and enviadas >= MAX_ENVIOS:
+                print(f"[top] límite de {MAX_ENVIOS} envíos alcanzado; "
+                      "el resto queda para la próxima corrida")
+                break
             # Sin análisis (m == -1) se envía igual, con el score básico
             m = match_de(job)
             if 0 <= m < MIN_MATCH:
