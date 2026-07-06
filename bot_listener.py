@@ -34,6 +34,8 @@ TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = "gemini-2.5-flash"
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = "llama-3.3-70b-versatile"  # respaldo gratis si Gemini falla
 
 API = f"https://api.telegram.org/bot{TOKEN}"
 FILE_API = f"https://api.telegram.org/file/bot{TOKEN}"
@@ -52,8 +54,9 @@ AYUDA = (
     "🔎 /buscar — corre la búsqueda de ofertas ahora\n"
     "📈 /estado — última corrida, ofertas vistas y umbral actual\n"
     "🎚 /umbral 70 — solo notificar ofertas con match ≥ 70\n"
-    "📌 /aplique — responde con este comando al mensaje de una oferta "
-    "cuando apliques, y te recuerdo hacer seguimiento en 5 días\n"
+    "⏸ /pausa — dejo de mandarte ofertas hasta que digas /reanudar\n"
+    "📌 Responde cualquier cosa al mensaje de una oferta cuando apliques "
+    "(o usa /aplique) y te recuerdo hacer seguimiento en 5 días\n"
     "📄 Envíame tu hoja de vida en PDF y actualizo tu perfil de matching\n"
     "❓ /ayuda — este mensaje"
 )
@@ -73,9 +76,12 @@ SYSTEM_PROMPT_BASE = (
     "oferta pide B2+ o bilingüe, dile honestamente que no aplica.\n\n"
     "Contexto del sistema: existe un script que busca ofertas en GetOnBoard "
     "y Computrabajo, las filtra y se las manda por este chat. Los comandos "
-    "son /buscar, /estado, /umbral N y /aplique (registra una aplicación "
-    "para recordarle hacer seguimiento a los 5 días). Si pide buscar "
-    "ofertas, recuérdale usar /buscar.\n\n"
+    "son /buscar, /estado, /umbral N, /pausa y /reanudar (pausan/reactivan "
+    "las notificaciones de ofertas) y /aplique (registra una aplicación "
+    "para recordarle hacer seguimiento a los 5 días; también puede "
+    "simplemente responder al mensaje de la oferta). Si pide buscar "
+    "ofertas, recuérdale usar /buscar; si pide que pares de mandarle "
+    "ofertas, recuérdale /pausa.\n\n"
     f"=== PERFIL DE ERIK ===\n"
 )
 
@@ -85,7 +91,7 @@ historial = []  # memoria corta de conversación (se reinicia al reiniciar)
 # ============ UTILIDADES ============
 
 def redact(text: str) -> str:
-    for secret in (TOKEN, GEMINI_API_KEY):
+    for secret in (TOKEN, GEMINI_API_KEY, GROQ_API_KEY):
         if secret:
             text = text.replace(secret, "***")
     return text
@@ -143,25 +149,74 @@ def gemini(contents: list, system_prompt: str, as_json: bool = False):
     r.raise_for_status()
 
 
+def groq_chat(contents: list, system_prompt: str) -> str:
+    """Respaldo gratuito: mismo historial (formato Gemini) contra Groq."""
+    messages = [{"role": "system", "content": system_prompt}]
+    for turno in contents:
+        rol = "assistant" if turno["role"] == "model" else "user"
+        messages.append({"role": rol,
+                         "content": turno["parts"][0]["text"]})
+    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                      json={"model": GROQ_MODEL, "messages": messages,
+                            "temperature": 0.7},
+                      timeout=60,
+                      headers={"Authorization": f"Bearer {GROQ_API_KEY}"})
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+
 def charla(texto_usuario: str) -> str:
-    """Conversación en lenguaje natural, con memoria corta."""
+    """Conversación en lenguaje natural, con memoria corta.
+    Gemini primero; si falla (cuota/sobrecarga), Groq de respaldo."""
     historial.append({"role": "user", "parts": [{"text": texto_usuario}]})
     del historial[:-12]  # conserva solo los últimos 12 turnos
+    respuesta = None
     try:
         respuesta = gemini(historial, SYSTEM_PROMPT_BASE + perfil_actual())
-        historial.append({"role": "model", "parts": [{"text": respuesta}]})
-        # Gemini a veces mete markdown pese al prompt; en texto plano de
-        # Telegram se verían los asteriscos
-        return re.sub(r"\*{1,2}([^*]+)\*{1,2}", r"\1", respuesta)
     except Exception as e:
         log(f"error Gemini: {e}")
-        return ("😓 No pude pensar la respuesta (falla con Gemini). "
+    if respuesta is None and GROQ_API_KEY:
+        try:
+            respuesta = groq_chat(historial,
+                                  SYSTEM_PROMPT_BASE + perfil_actual())
+            log("respuesta generada con Groq (respaldo)")
+        except Exception as e:
+            log(f"error Groq: {e}")
+    if respuesta is None:
+        return ("😓 No pude pensar la respuesta (fallaron Gemini y Groq). "
                 "Intenta de nuevo en un momento.")
+    historial.append({"role": "model", "parts": [{"text": respuesta}]})
+    # Los modelos a veces meten markdown pese al prompt; en texto plano de
+    # Telegram se verían los asteriscos
+    return re.sub(r"\*{1,2}([^*]+)\*{1,2}", r"\1", respuesta)
 
 
 # ============ COMANDOS ============
 
-def cmd_buscar():
+def pausado() -> bool:
+    return os.getenv("PAUSA_NOTIFICACIONES", "0") == "1"
+
+
+def cmd_pausa():
+    set_key(str(ENV_FILE), "PAUSA_NOTIFICACIONES", "1")
+    os.environ["PAUSA_NOTIFICACIONES"] = "1"
+    send("⏸ Listo, pauso las búsquedas y notificaciones de ofertas. "
+         "No te mando nada más hasta que digas /reanudar. "
+         "El resto del bot (chat, /aplique, /estado) sigue funcionando.")
+
+
+def cmd_reanudar():
+    set_key(str(ENV_FILE), "PAUSA_NOTIFICACIONES", "0")
+    os.environ["PAUSA_NOTIFICACIONES"] = "0"
+    send("▶️ ¡De vuelta! Reactivo las búsquedas automáticas. "
+         "Si quieres una ya mismo: /buscar")
+
+
+def cmd_buscar(forzada: bool = False):
+    if pausado() and not forzada:
+        send("⏸ Las notificaciones están en pausa. Usa /reanudar para "
+             "reactivarlas, o /buscar ya para forzar una búsqueda puntual.")
+        return
     send("🔎 Buscando ofertas... esto toma unos minutos "
          "(voy con calma para no molestar a los portales). "
          "Te van llegando las que valgan la pena.")
@@ -332,6 +387,8 @@ def registrar_comandos():
         {"command": "buscar", "description": "Buscar ofertas ahora"},
         {"command": "estado", "description": "Última corrida y umbral"},
         {"command": "umbral", "description": "Fijar match mínimo (0-100)"},
+        {"command": "pausa", "description": "Pausar búsquedas y notificaciones"},
+        {"command": "reanudar", "description": "Reactivar las notificaciones"},
         {"command": "aplique", "description": "Registrar que apliqué a una oferta"},
         {"command": "ayuda", "description": "Qué sé hacer"},
     ]}, timeout=10)
@@ -355,7 +412,11 @@ def handle_message(msg: dict):
         cmd = partes[0].lower().split("@")[0]
         arg = partes[1] if len(partes) > 1 else ""
         if cmd == "/buscar":
-            cmd_buscar()
+            cmd_buscar(forzada=arg.strip().lower() == "ya")
+        elif cmd == "/pausa":
+            cmd_pausa()
+        elif cmd == "/reanudar":
+            cmd_reanudar()
         elif cmd == "/estado":
             cmd_estado()
         elif cmd == "/umbral":
@@ -366,6 +427,10 @@ def handle_message(msg: dict):
             send(AYUDA)
         else:
             send("No conozco ese comando 🤔\n\n" + AYUDA)
+    elif (msg.get("reply_to_message") or {}).get("text", "").startswith("🎯"):
+        # Responder al mensaje de una oferta (con cualquier texto) la marca
+        # como aplicada, sin necesidad del comando /aplique
+        cmd_aplique("", msg)
     else:
         send(charla(texto), parse_mode="")
 
@@ -402,7 +467,8 @@ def main():
                         log(f"error manejando mensaje: {e}")
             # Búsqueda automática si la última corrida ya está vieja.
             # ultimo_intento_auto evita reintentar en ráfaga si algo falla.
-            if AUTO_SEARCH_HOURS > 0 and 7 <= datetime.now().hour <= 22 \
+            if AUTO_SEARCH_HOURS > 0 and not pausado() \
+                    and 7 <= datetime.now().hour <= 22 \
                     and time.time() - ultimo_intento_auto > 3600:
                 mtime = STATE_FILE.stat().st_mtime if STATE_FILE.exists() else 0
                 if time.time() - mtime > AUTO_SEARCH_HOURS * 3600:

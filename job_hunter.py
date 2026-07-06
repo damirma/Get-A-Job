@@ -34,8 +34,11 @@ load_dotenv(ENV_FILE)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 
 GEMINI_MODEL = "gemini-2.5-flash"
+# Respaldo gratuito cuando Gemini falla o se queda sin cuota
+GROQ_MODEL = "llama-3.3-70b-versatile"
 GEMINI_CACHE_FILE = BASE_DIR / "gemini_cache.json"
 PERFIL_FILE = BASE_DIR / "perfil.md"
 
@@ -97,7 +100,7 @@ def title_key(title: str, company: str) -> str:
 
 def redact(text: str) -> str:
     """Evita que las keys se filtren en mensajes de error."""
-    for secret in (TELEGRAM_TOKEN, GEMINI_API_KEY):
+    for secret in (TELEGRAM_TOKEN, GEMINI_API_KEY, GROQ_API_KEY):
         if secret:
             text = text.replace(secret, "***")
     return text
@@ -171,14 +174,8 @@ def load_perfil() -> str:
     return "Estudiante de Ingeniería de Sistemas en Bogotá buscando primer empleo junior."
 
 
-def analyze_with_gemini(job: dict, perfil: str, cache: dict) -> dict | None:
-    """Match 0-100 + habilidades a resaltar + párrafo de presentación.
-    Cachea por ID de oferta para no gastar cuota. None si Gemini falla."""
-    if job["id"] in cache:
-        return cache[job["id"]]
-    if not GEMINI_API_KEY:
-        return None
-    prompt = (
+def build_analysis_prompt(job: dict, perfil: str) -> str:
+    return (
         "Eres un asesor laboral experto en el mercado tech colombiano. "
         "Evalúa el encaje entre este candidato y la oferta.\n\n"
         f"=== PERFIL DEL CANDIDATO ===\n{perfil}\n\n"
@@ -186,7 +183,10 @@ def analyze_with_gemini(job: dict, perfil: str, cache: dict) -> dict | None:
         f"Empresa: {job['company']}\n"
         f"Descripción: {job['desc'][:3000]}\n\n"
         "Responde SOLO con JSON válido con estas claves:\n"
-        '{"match": <0-100, sé honesto: si piden algo que el candidato no '
+        '{"resumen": "<2-3 frases: qué es el trabajo, modalidad '
+        "(remoto/híbrido/presencial), tipo de contrato si se menciona, y los "
+        'requisitos clave>", '
+        '"match": <0-100, sé honesto: si piden algo que el candidato no '
         "cumple (inglés alto, seniority, años de experiencia) baja el match>, "
         '"justificacion": "<1-2 frases>", '
         '"resaltar": ["<3-4 habilidades DEL CANDIDATO relevantes para ESTA '
@@ -196,6 +196,10 @@ def analyze_with_gemini(job: dict, perfil: str, cache: dict) -> dict | None:
         "aplicar; conecta la experiencia real del candidato con la oferta "
         'sin inventar experiencia>"}'
     )
+
+
+def call_gemini_json(prompt: str) -> dict:
+    """Una llamada a Gemini pidiendo JSON. Lanza excepción si falla."""
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"response_mime_type": "application/json",
@@ -204,23 +208,57 @@ def analyze_with_gemini(job: dict, perfil: str, cache: dict) -> dict | None:
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{GEMINI_MODEL}:generateContent")
     for intento in (1, 2):
+        r = requests.post(url, json=body, timeout=60,
+                          headers={"x-goog-api-key": GEMINI_API_KEY})
+        if (r.status_code == 429 or r.status_code >= 500) and intento == 1:
+            print(f"[Gemini] HTTP {r.status_code}, espero 20s y reintento...")
+            time.sleep(20)
+            continue
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return json.loads(text)
+    raise RuntimeError("Gemini no respondió tras los reintentos")
+
+
+def call_groq_json(prompt: str) -> dict:
+    """Una llamada a Groq (gratis) pidiendo JSON. Lanza excepción si falla."""
+    body = {
+        "model": GROQ_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.7,
+    }
+    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                      json=body, timeout=60,
+                      headers={"Authorization": f"Bearer {GROQ_API_KEY}"})
+    r.raise_for_status()
+    return json.loads(r.json()["choices"][0]["message"]["content"])
+
+
+def analyze_with_gemini(job: dict, perfil: str, cache: dict) -> dict | None:
+    """Match 0-100 + habilidades a resaltar + párrafo de presentación.
+    Gemini primero, Groq de respaldo. Cachea por ID de oferta para no
+    gastar cuota. None si ambos fallan."""
+    if job["id"] in cache:
+        return cache[job["id"]]
+    prompt = build_analysis_prompt(job, perfil)
+    result = None
+    if GEMINI_API_KEY:
         try:
-            r = requests.post(url, json=body, timeout=60,
-                              headers={"x-goog-api-key": GEMINI_API_KEY})
-            if r.status_code == 429 and intento == 1:
-                print("[Gemini] rate limit, espero 30s...")
-                time.sleep(30)
-                continue
-            r.raise_for_status()
-            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            result = json.loads(text)
-            cache[job["id"]] = result
-            save_gemini_cache(cache)  # crash-safe: se guarda tras cada llamada
-            return result
+            result = call_gemini_json(prompt)
         except Exception as e:
             print(f"[Gemini] error en '{job['title'][:40]}': {redact(str(e))}")
-            return None
-    return None
+    if result is None and GROQ_API_KEY:
+        try:
+            result = call_groq_json(prompt)
+            print(f"[Groq] analizada de respaldo: {job['title'][:40]}")
+        except Exception as e:
+            print(f"[Groq] error en '{job['title'][:40]}': {redact(str(e))}")
+    if result is None:
+        return None
+    cache[job["id"]] = result
+    save_gemini_cache(cache)  # crash-safe: se guarda tras cada llamada
+    return result
 
 
 # ============ TELEGRAM ============
@@ -283,8 +321,10 @@ def build_message(job: dict) -> str:
     a = job.get("analysis")
     lines = [f"🎯 <b>{t}</b>", f"🏢 {c} · {job['source']}"]
     if a:
-        lines.append(f"📊 Match Gemini: <b>{a.get('match', '?')}/100</b> "
+        lines.append(f"📊 Match IA: <b>{a.get('match', '?')}/100</b> "
                      f"(score básico: {job['score']})")
+        if a.get("resumen"):
+            lines.append(f"📝 {html.escape(str(a['resumen']))}")
         if a.get("justificacion"):
             lines.append(f"💡 {html.escape(str(a['justificacion']))}")
         if a.get("resaltar"):
